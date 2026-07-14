@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Dataset — too large for GitHub, download separately
+data/
+
+# Results — generated outputs, not source code
+results/
