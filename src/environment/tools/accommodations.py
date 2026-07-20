@@ -23,7 +23,7 @@ class Accommodations:
         if city in self._cache:
             return self._cache[city]
 
-        file_path = DATA_DIR / city / f"accommodations_{city}.csv"
+        file_path = DATA_DIR / city / f"accommodations.csv"
 
         if not file_path.exists():
             raise FileNotFoundError(
