@@ -115,6 +115,16 @@ class DFSPlanner:
             for a in day["activities"]
         )
 
+    def _visited_pois(self, plan):
+        """Set of venue names already in the plan (excludes transport legs)."""
+        visited = set()
+        for day in plan["itinerary"]:
+            for act in day["activities"]:
+                pos = act.get("position", "")
+                if pos:
+                    visited.add(pos)
+        return visited
+
     # ── NEXT ACTIVITY TYPE ────────────────────────────────────────────────────
 
     def _get_next_activity_type(self, plan, query):
@@ -321,7 +331,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
 
         # ── RESTAURANT ─────────────────────────────────────────────────────
         if next_type == "restaurant":
-            # ── FIX (Bug 2): pre-filter by cuisine if constraint demands it
+            # Pre-filter by cuisine if constraint demands it
             cuisine = self._get_cuisine_requirement(constraints)
             if cuisine:
                 candidates = self.restaurants.select(
@@ -329,10 +339,15 @@ Output ONLY names, one per line, no numbers, no explanation."""
                     func=lambda x: str(x).lower() == cuisine.lower()
                 )
                 if candidates.empty:
-                    # Fall back to all restaurants if no match found
                     candidates = self.restaurants.select(plan["target_city"], key="name", func=lambda x: True)
             else:
                 candidates = self.restaurants.select(plan["target_city"], key="name", func=lambda x: True)
+
+            # Deduplicate: remove already-visited restaurants
+            visited = self._visited_pois(plan)
+            deduped = candidates[~candidates["name"].isin(visited)]
+            if not deduped.empty:
+                candidates = deduped
 
             ranked = self._rank_pois(candidates, query, plan, "restaurant")
             for row in ranked[:5]:
@@ -347,7 +362,14 @@ Output ONLY names, one per line, no numbers, no explanation."""
         # ── ATTRACTION ─────────────────────────────────────────────────────
         if next_type == "attraction":
             candidates = self.attractions.select(plan["target_city"], key="name", func=lambda x: True)
-            ranked     = self._rank_pois(candidates, query, plan, "attraction")
+
+            # Deduplicate: remove already-visited attractions
+            visited = self._visited_pois(plan)
+            deduped = candidates[~candidates["name"].isin(visited)]
+            if not deduped.empty:
+                candidates = deduped
+
+            ranked = self._rank_pois(candidates, query, plan, "attraction")
             for row in ranked[:5]:
                 activity = self._build_attraction_activity(row, plan)
                 self._add_activity(plan, activity)
@@ -426,5 +448,11 @@ Output ONLY names, one per line, no numbers, no explanation."""
         # Clean up empty trailing day if present
         if result and result["itinerary"] and not result["itinerary"][-1]["activities"]:
             result["itinerary"].pop()
+
+        # Sort each day's activities by start_time so return train
+        # (e.g. 14:00) appears before dinner (17:45) and hotel (22:00)
+        if result:
+            for day in result["itinerary"]:
+                day["activities"].sort(key=lambda a: a.get("start_time", "99:99"))
 
         return result if success else None
