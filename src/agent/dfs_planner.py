@@ -1,4 +1,6 @@
+import re
 import time as time_module
+
 import urllib.request
 import json
 
@@ -8,11 +10,10 @@ from src.environment.tools.accommodations import Accommodations
 from src.environment.tools.intercity_transport import IntercityTransport
 from src.environment.tools.transportation import Transportation
 from src.environment.tools.poi import Poi
-
 from src.symbol_verification.dsl_executor import DSLExecutor
 
-
 class DFSPlanner:
+
     def __init__(self, model="qwen2.5:7b", ollama_url="http://localhost:11434", max_time_seconds=300):
         self.restaurants    = Restaurants()
         self.attractions    = Attractions()
@@ -29,9 +30,9 @@ class DFSPlanner:
     def _call_qwen(self, prompt):
         url  = f"{self.ollama_url}/api/generate"
         body = json.dumps({
-            "model":  self.model,
-            "prompt": prompt,
-            "stream": False,
+            "model":   self.model,
+            "prompt":  prompt,
+            "stream":  False,
             "options": {"temperature": 0.3, "top_p": 0.9}
         }).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
@@ -73,12 +74,9 @@ class DFSPlanner:
         for act in plan["itinerary"][-1]["activities"]:
             if act.get("type") == "restaurant":
                 h = int(act.get("start_time", "00:00").split(":")[0])
-                if meal_type == "breakfast" and 5 <= h < 10:
-                    return True
-                if meal_type == "lunch" and 11 <= h < 15:
-                    return True
-                if meal_type == "dinner" and 17 <= h < 22:
-                    return True
+                if meal_type == "breakfast" and 5  <= h < 10: return True
+                if meal_type == "lunch"     and 11 <= h < 15: return True
+                if meal_type == "dinner"    and 17 <= h < 22: return True
         return False
 
     def _has_accommodation_today(self, plan):
@@ -89,51 +87,72 @@ class DFSPlanner:
                 return True
         return False
 
+    # ── CONSTRAINT HELPERS ────────────────────────────────────────────────────
+
+    def _get_cuisine_requirement(self, constraints):
+        """Extract cuisine type string from a restaurant_type constraint, e.g. 'Beijing cuisine'."""
+        for c in constraints:
+            if "restaurant_type" in c and "==" in c:
+                m = re.search(r'==\s*["\']([^"\']+)["\']', c)
+                if m:
+                    return m.group(1)
+        return None
+
+    def _get_budget_limit(self, constraints):
+        """Extract numeric budget ceiling from a total_cost / activity_cost constraint."""
+        for c in constraints:
+            if ("total_cost" in c or "activity_cost" in c) and "<=" in c:
+                m = re.search(r'<=\s*(\d+(?:\.\d+)?)', c)
+                if m:
+                    return float(m.group(1))
+        return None
+
+    def _current_cost(self, plan):
+        """Sum of all activity costs accumulated so far."""
+        return sum(
+            float(a.get("cost", 0))
+            for day in plan["itinerary"]
+            for a in day["activities"]
+        )
+
     # ── NEXT ACTIVITY TYPE ────────────────────────────────────────────────────
 
     def _get_next_activity_type(self, plan, query):
         """
-        Clean rule-based scheduler.
-        Decides what the next activity should be based on:
-        - Which day we are on
-        - What time it is
-        - What meals and accommodation have been done today
+        Rule-based scheduler.  Decides what the next activity should be based on
+        current day, current time, and what has already been done today.
+
+        FIX (Bug 1): return transport is triggered when we are on the LAST day
+        AND the hotel for that day has already been booked — NOT by creating a
+        phantom "day N+1".  This keeps day_count == plan["days"].
         """
         current_day = self._current_day(plan)
-        h = int(self._current_time(plan).split(":")[0])
+        h           = int(self._current_time(plan).split(":")[0])
 
-        # Return journey — current_day is incremented AFTER hotel each day.
-        # When it exceeds plan["days"], we need to go home.
-        if current_day > plan["days"]:
-            return "intercity_transport_return"
-
-        # Intercity arrival — first thing on day 1
+        # ── Intercity arrival — first thing on day 1
         if current_day == 1 and not self._has_arrived(plan):
             return "intercity_transport_go"
 
-        # Meals — strict time windows
-        if h < 10 and not self._has_meal_today(plan, "breakfast"):
-            return "restaurant"
+        # ── Return journey — triggered once last-day hotel is booked
+        #    (was: current_day > plan["days"] — created a phantom day 3)
+        if current_day == plan["days"] and self._has_accommodation_today(plan):
+            return "intercity_transport_return"
 
-        if 11 <= h < 15 and not self._has_meal_today(plan, "lunch"):
-            return "restaurant"
+        # ── Meals — strict time windows
+        if h < 10  and not self._has_meal_today(plan, "breakfast"): return "restaurant"
+        if 11 <= h < 15 and not self._has_meal_today(plan, "lunch"):    return "restaurant"
+        if 17 <= h < 21 and not self._has_meal_today(plan, "dinner"):   return "restaurant"
 
-        if 17 <= h < 21 and not self._has_meal_today(plan, "dinner"):
-            return "restaurant"
-
-        # Go to hotel after dinner
+        # ── Go to hotel after dinner or if very late
         if self._has_meal_today(plan, "dinner") and not self._has_accommodation_today(plan):
             return "accommodation"
-
-        # Go to hotel if very late
         if h >= 21 and not self._has_accommodation_today(plan):
             return "accommodation"
 
-        # Visit attractions during the day
+        # ── Visit attractions during the day
         if h < 17:
             return "attraction"
 
-        # Default
         return "accommodation"
 
     # ── LLM POI RANKING ───────────────────────────────────────────────────────
@@ -142,7 +161,7 @@ class DFSPlanner:
         if len(candidates) <= 1:
             return [row for _, row in candidates.iterrows()]
 
-        names = candidates["name"].head(15).tolist()
+        names  = candidates["name"].head(15).tolist()
         prompt = f"""Travel assistant. User wants: {query}
 Day {self._current_day(plan)}, time {self._current_time(plan)}.
 Rank these {poi_type} options best-first for this user:
@@ -159,11 +178,9 @@ Output ONLY names, one per line, no numbers, no explanation."""
             match = candidates[candidates["name"] == name]
             if not match.empty:
                 ranked.append(match.iloc[0])
-
         for _, row in candidates.iterrows():
             if row["name"] not in ranked_names:
                 ranked.append(row)
-
         return ranked[:10]
 
     # ── ADD / REMOVE ──────────────────────────────────────────────────────────
@@ -180,7 +197,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 plan["itinerary"].pop()
 
     def _add_minutes(self, time_str, minutes):
-        h, m = map(int, time_str.split(":"))
+        h, m  = map(int, time_str.split(":"))
         total = h * 60 + m + int(minutes)
         return f"{(total//60)%24:02d}:{total%60:02d}"
 
@@ -190,13 +207,13 @@ Output ONLY names, one per line, no numbers, no explanation."""
         start = self._add_minutes(self._current_time(plan), 15)
         end   = self._add_minutes(start, 60)
         return {
-            "type":       "restaurant",
-            "position":   str(row["name"]),
-            "cost":       float(row.get("price", 0)) * plan["people_number"],
-            "price":      float(row.get("price", 0)),
+            "type":      "restaurant",
+            "position":  str(row["name"]),
+            "cost":      float(row.get("price", 0)) * plan["people_number"],
+            "price":     float(row.get("price", 0)),
             "start_time": start,
             "end_time":   end,
-            "tickets":    plan["people_number"]
+            "tickets":   plan["people_number"]
         }
 
     def _build_attraction_activity(self, row, plan):
@@ -204,25 +221,25 @@ Output ONLY names, one per line, no numbers, no explanation."""
         mins  = max(90, int(row.get("recommendmintime", 1)) * 60)
         end   = self._add_minutes(start, mins)
         return {
-            "type":       "attraction",
-            "position":   str(row["name"]),
-            "cost":       float(row.get("price", 0)) * plan["people_number"],
-            "price":      float(row.get("price", 0)),
+            "type":      "attraction",
+            "position":  str(row["name"]),
+            "cost":      float(row.get("price", 0)) * plan["people_number"],
+            "price":     float(row.get("price", 0)),
             "start_time": start,
             "end_time":   end,
-            "tickets":    plan["people_number"]
+            "tickets":   plan["people_number"]
         }
 
     def _build_hotel_activity(self, row, plan):
         return {
-            "type":       "accommodation",
-            "position":   str(row["name"]),
-            "cost":       float(row.get("price", 0)),
-            "price":      float(row.get("price", 0)),
+            "type":      "accommodation",
+            "position":  str(row["name"]),
+            "cost":      float(row.get("price", 0)),
+            "price":     float(row.get("price", 0)),
             "start_time": "22:00",
             "end_time":   "08:00",
-            "rooms":      max(1, plan["people_number"] // max(1, int(row.get("numbed", 1)))),
-            "room_type":  int(row.get("numbed", 1))
+            "rooms":     max(1, plan["people_number"] // max(1, int(row.get("numbed", 1)))),
+            "room_type": int(row.get("numbed", 1))
         }
 
     # ── VALIDATE ──────────────────────────────────────────────────────────────
@@ -244,14 +261,20 @@ Output ONLY names, one per line, no numbers, no explanation."""
         if depth > 60:
             return False, plan
 
+        # ── FIX (Bug 3): Early budget pruning ─────────────────────────────
+        budget = self._get_budget_limit(constraints)
+        if budget is not None and self._current_cost(plan) > budget:
+            return False, plan
+
         next_type = self._get_next_activity_type(plan, query)
         print(f"[DFS depth={depth}] Next: {next_type}, day={self._current_day(plan)}, time={self._current_time(plan)}")
 
         # ── INTERCITY GO ───────────────────────────────────────────────────
         if next_type == "intercity_transport_go":
-            options = self.intercity.select(plan["start_city"], plan["target_city"], "train", "06:00")
+            options = self.intercity.select(plan["start_city"], plan["target_city"], "train",    "06:00")
             if not options:
                 options = self.intercity.select(plan["start_city"], plan["target_city"], "airplane", "06:00")
+
             for opt in options[:5]:
                 activity = {
                     "type":       "train" if opt.get("TrainID") else "airplane",
@@ -274,9 +297,10 @@ Output ONLY names, one per line, no numbers, no explanation."""
 
         # ── INTERCITY RETURN ───────────────────────────────────────────────
         if next_type == "intercity_transport_return":
-            options = self.intercity.select(plan["target_city"], plan["start_city"], "train", "10:00")
+            options = self.intercity.select(plan["target_city"], plan["start_city"], "train",    "10:00")
             if not options:
                 options = self.intercity.select(plan["target_city"], plan["start_city"], "airplane", "10:00")
+
             for opt in options[:5]:
                 activity = {
                     "type":       "train" if opt.get("TrainID") else "airplane",
@@ -288,6 +312,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
                     "cost":       float(opt.get("Cost", 0)) * plan["people_number"],
                     "tickets":    plan["people_number"]
                 }
+                # Add return to CURRENT (last real) day — no phantom "day 3"
                 plan["itinerary"][-1]["activities"].append(activity)
                 if self._validate(plan, constraints):
                     return True, plan
@@ -296,7 +321,19 @@ Output ONLY names, one per line, no numbers, no explanation."""
 
         # ── RESTAURANT ─────────────────────────────────────────────────────
         if next_type == "restaurant":
-            candidates = self.restaurants.select(plan["target_city"], key="name", func=lambda x: True)
+            # ── FIX (Bug 2): pre-filter by cuisine if constraint demands it
+            cuisine = self._get_cuisine_requirement(constraints)
+            if cuisine:
+                candidates = self.restaurants.select(
+                    plan["target_city"], key="cuisine",
+                    func=lambda x: str(x).lower() == cuisine.lower()
+                )
+                if candidates.empty:
+                    # Fall back to all restaurants if no match found
+                    candidates = self.restaurants.select(plan["target_city"], key="name", func=lambda x: True)
+            else:
+                candidates = self.restaurants.select(plan["target_city"], key="name", func=lambda x: True)
+
             ranked = self._rank_pois(candidates, query, plan, "restaurant")
             for row in ranked[:5]:
                 activity = self._build_restaurant_activity(row, plan)
@@ -310,7 +347,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
         # ── ATTRACTION ─────────────────────────────────────────────────────
         if next_type == "attraction":
             candidates = self.attractions.select(plan["target_city"], key="name", func=lambda x: True)
-            ranked = self._rank_pois(candidates, query, plan, "attraction")
+            ranked     = self._rank_pois(candidates, query, plan, "attraction")
             for row in ranked[:5]:
                 activity = self._build_attraction_activity(row, plan)
                 self._add_activity(plan, activity)
@@ -323,27 +360,31 @@ Output ONLY names, one per line, no numbers, no explanation."""
         # ── ACCOMMODATION ──────────────────────────────────────────────────
         if next_type == "accommodation":
             candidates = self.accommodations.select(plan["target_city"], key="name", func=lambda x: True)
-            ranked = self._rank_pois(candidates, query, plan, "accommodation")
+            ranked     = self._rank_pois(candidates, query, plan, "accommodation")
+
             for row in ranked[:5]:
                 activity = self._build_hotel_activity(row, plan)
                 self._add_activity(plan, activity)
 
-                # KEY FIX: ALWAYS advance to next day after hotel.
-                # After last day's hotel, current_day becomes plan["days"]+1
-                # which triggers intercity_transport_return on the next call.
-                plan["itinerary"].append({
-                    "day":        len(plan["itinerary"]) + 1,
-                    "activities": []
-                })
+                # ── FIX (Bug 1): only advance to a new day when NOT on the last day.
+                #    After the last hotel, _get_next_activity_type already returns
+                #    "intercity_transport_return" — no phantom day 3 needed.
+                is_last_day = len(plan["itinerary"]) >= plan["days"]
+                if not is_last_day:
+                    plan["itinerary"].append({
+                        "day": len(plan["itinerary"]) + 1,
+                        "activities": []
+                    })
 
                 success, result = self._dfs(plan, query, constraints, depth + 1)
                 if success:
                     return True, result
 
-                # Backtrack: remove empty next-day, then the hotel
-                if plan["itinerary"] and not plan["itinerary"][-1]["activities"]:
+                # Backtrack: pop empty next-day (if we created one), then the hotel
+                if not is_last_day and plan["itinerary"] and not plan["itinerary"][-1]["activities"]:
                     plan["itinerary"].pop()
                 self._remove_last_activity(plan)
+
             return False, plan
 
         return False, plan
@@ -379,7 +420,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
         constraints      = constraints or []
 
         success, result = self._dfs(plan, query, constraints)
-        elapsed = time_module.time() - self._start_time
+        elapsed         = time_module.time() - self._start_time
         print(f"\n[DFSPlanner] Took {elapsed:.1f}s, success={success}")
 
         # Clean up empty trailing day if present
