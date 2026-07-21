@@ -201,7 +201,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
 
     def _build_attraction_activity(self, row, plan):
         start = self._add_minutes(self._current_time(plan), 15)
-        mins  = int(row.get("recommendmintime", 1)) * 60
+        mins  = max(90, int(row.get("recommendmintime", 1)) * 60)
         end   = self._add_minutes(start, mins)
         return {
             "type":       "attraction",

@@ -46,7 +46,7 @@ def start_city(plan):
 
 def target_city(plan):
     """The destination city."""
-    return plan["target_city"]
+    return plan["target_city"].title()
 
 
 def allactivities(plan):
