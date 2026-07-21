@@ -27,6 +27,9 @@ class DFSPlanner:
         self.ollama_url     = ollama_url
         self.max_time_seconds = max_time_seconds
         self._start_time    = None
+        # Cache LLM rankings: key=(city, poi_type) -> list of ranked names.
+        # Eliminates redundant Qwen calls during backtracking.
+        self._ranking_cache = {}
 
     def _call_qwen(self, prompt):
         url  = f"{self.ollama_url}/api/generate"
@@ -45,7 +48,7 @@ class DFSPlanner:
             print(f"[DFSPlanner] Qwen call failed: {e}")
             return ""
 
-    # ── PLAN STATE HELPERS ────────────────────────────────────────────────────
+    # -- PLAN STATE HELPERS ---------------------------------------------------
 
     def _current_day(self, plan):
         if not plan["itinerary"]:
@@ -88,7 +91,7 @@ class DFSPlanner:
                 return True
         return False
 
-    # ── CONSTRAINT HELPERS ────────────────────────────────────────────────────
+    # -- CONSTRAINT HELPERS ---------------------------------------------------
 
     def _get_cuisine_requirement(self, constraints):
         """Extract cuisine type string from a restaurant_type constraint."""
@@ -99,13 +102,31 @@ class DFSPlanner:
                     return m.group(1)
         return None
 
-    def _get_budget_limit(self, constraints):
-        """Extract numeric budget ceiling from a total_cost / activity_cost constraint."""
+    def _get_budget_limit(self, constraints, people=1):
+        """
+        Extract total-cost budget ceiling from DSL constraints.
+
+        Handles three patterns:
+          total_cost <= X            -> return X
+          total_cost / people < X   -> return X * people  (per-person budget)
+          total_cost < X            -> return X
+        """
         for c in constraints:
-            if ("total_cost" in c or "activity_cost" in c) and "<=" in c:
-                m = re.search(r'<=\s*(\d+(?:\.\d+)?)', c)
+            if "total_cost" not in c and "activity_cost" not in c:
+                continue
+            # Pattern 1: total_cost <= X (most common)
+            m = re.search(r'<=\s*(\d+(?:\.\d+)?)', c)
+            if m:
+                return float(m.group(1))
+            # Pattern 2: per-person budget  total_cost / people < X
+            if "/" in c and "people" in c:
+                m = re.search(r'(?<!=)<\s*(\d+(?:\.\d+)?)', c)
                 if m:
-                    return float(m.group(1))
+                    return float(m.group(1)) * people
+            # Pattern 3: strict less-than  total_cost < X
+            m = re.search(r'(?<!=)<\s*(\d+(?:\.\d+)?)', c)
+            if m:
+                return float(m.group(1))
         return None
 
     def _current_cost(self, plan):
@@ -126,15 +147,28 @@ class DFSPlanner:
                     visited.add(pos)
         return visited
 
-    # ── NEXT ACTIVITY TYPE ────────────────────────────────────────────────────
+    def _get_min_return_cost(self, plan):
+        """
+        Minimum cost of available return-trip transport options.
+        Used to pre-check budget feasibility before booking the last hotel.
+        """
+        options = self.intercity.select(plan["target_city"], plan["start_city"], "train", "08:00")
+        if not options:
+            options = self.intercity.select(plan["target_city"], plan["start_city"], "airplane", "08:00")
+        if not options:
+            return 0
+        costs = [float(opt.get("Cost", 0)) * plan["people_number"] for opt in options[:5]]
+        return min(costs) if costs else 0
+
+    # -- NEXT ACTIVITY TYPE ---------------------------------------------------
 
     def _get_next_activity_type(self, plan, query):
         """
         Rule-based scheduler.
 
         Itinerary structure produced:
-          day 1 … day N  : destination activity days, each ending with a hotel
-          day N+1        : departure day — return transport only
+          day 1 ... day N  : destination days, each ending with a hotel
+          day N+1          : departure day -- return transport only
 
         day_count() in concept_func.py counts only days that have an
         accommodation booking, so len(itinerary) == plan["days"] + 1 at
@@ -143,37 +177,70 @@ class DFSPlanner:
         current_day = self._current_day(plan)
         h           = int(self._current_time(plan).split(":")[0])
 
-        # Intercity arrival — very first activity on day 1
         if current_day == 1 and not self._has_arrived(plan):
             return "intercity_transport_go"
 
-        # Departure day — triggered once we advance past the last hotel night
         if current_day > plan["days"]:
             return "intercity_transport_return"
 
-        # Meals — strict time windows
         if h < 10  and not self._has_meal_today(plan, "breakfast"): return "restaurant"
         if 11 <= h < 15 and not self._has_meal_today(plan, "lunch"):    return "restaurant"
         if 17 <= h < 21 and not self._has_meal_today(plan, "dinner"):   return "restaurant"
 
-        # Go to hotel after dinner or if very late
         if self._has_meal_today(plan, "dinner") and not self._has_accommodation_today(plan):
             return "accommodation"
         if h >= 21 and not self._has_accommodation_today(plan):
             return "accommodation"
 
-        # Visit attractions during the day
         if h < 17:
             return "attraction"
 
         return "accommodation"
 
-    # ── LLM POI RANKING ───────────────────────────────────────────────────────
+    # -- LLM POI RANKING ------------------------------------------------------
 
-    def _rank_pois(self, candidates, query, plan, poi_type):
+    def _rank_pois(self, candidates, query, plan, poi_type, remaining=None, budget=None):
+        """
+        Rank POI candidates for the current planning context.
+
+        Optimizations:
+        1. Price-sort when budget is tight (remaining < 30% of total).
+           Finds cheap combinations faster when every yuan counts.
+        2. LRU-style cache by (city, poi_type).
+           During backtracking the same city+type is ranked many times;
+           caching eliminates redundant Qwen calls and dramatically speeds
+           up search for 3-day+ itineraries.
+        """
         if len(candidates) <= 1:
             return [row for _, row in candidates.iterrows()]
 
+        # Opt 1: sort cheapest-first when budget is very tight
+        if remaining is not None and budget and budget > 0:
+            if remaining / budget < 0.30:
+                try:
+                    sorted_df = candidates.sort_values("price", ascending=True)
+                    return [row for _, row in sorted_df.head(10).iterrows()]
+                except Exception:
+                    pass
+
+        # Opt 2: use cached ranking order
+        cache_key = (plan["target_city"], poi_type)
+        if cache_key in self._ranking_cache:
+            ranked_names = self._ranking_cache[cache_key]
+            name_set = set(candidates["name"].tolist())
+            ranked = []
+            for name in ranked_names:
+                if name in name_set:
+                    match = candidates[candidates["name"] == name]
+                    if not match.empty:
+                        ranked.append(match.iloc[0])
+            cached_set = set(ranked_names)
+            for _, row in candidates.iterrows():
+                if row["name"] not in cached_set:
+                    ranked.append(row)
+            return ranked[:10]
+
+        # Opt 3: call LLM and populate cache
         names  = candidates["name"].head(15).tolist()
         prompt = f"""Travel assistant. User wants: {query}
 Day {self._current_day(plan)}, time {self._current_time(plan)}.
@@ -186,6 +253,8 @@ Output ONLY names, one per line, no numbers, no explanation."""
             return [row for _, row in candidates.head(10).iterrows()]
 
         ranked_names = [line.strip() for line in response.split("\n") if line.strip()]
+        self._ranking_cache[cache_key] = ranked_names  # save to cache
+
         ranked = []
         for name in ranked_names:
             match = candidates[candidates["name"] == name]
@@ -196,7 +265,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 ranked.append(row)
         return ranked[:10]
 
-    # ── ADD / REMOVE ──────────────────────────────────────────────────────────
+    # -- ADD / REMOVE ---------------------------------------------------------
 
     def _add_activity(self, plan, activity):
         if not plan["itinerary"]:
@@ -214,7 +283,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
         total = h * 60 + m + int(minutes)
         return f"{(total//60)%24:02d}:{total%60:02d}"
 
-    # ── BUILD ACTIVITIES ──────────────────────────────────────────────────────
+    # -- BUILD ACTIVITIES -----------------------------------------------------
 
     def _build_restaurant_activity(self, row, plan):
         start = self._add_minutes(self._current_time(plan), 15)
@@ -255,7 +324,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
             "room_type":  int(row.get("numbed", 1))
         }
 
-    # ── VALIDATE ──────────────────────────────────────────────────────────────
+    # -- VALIDATE -------------------------------------------------------------
 
     def _validate(self, plan, constraints):
         if not constraints:
@@ -263,26 +332,26 @@ Output ONLY names, one per line, no numbers, no explanation."""
         result = self.executor.validate_plan(plan, constraints)
         return result["score"] >= 1.0
 
-    # ── DFS ───────────────────────────────────────────────────────────────────
+    # -- DFS ------------------------------------------------------------------
 
     def _dfs(self, plan, query, constraints, depth=0):
-        # Time budget
         if time_module.time() - self._start_time > self.max_time_seconds:
             return False, plan
 
-        # Depth guard
         if depth > 60:
             return False, plan
 
-        # Early budget pruning — prune branches already over budget
-        budget = self._get_budget_limit(constraints)
+        # Early budget pruning
+        budget = self._get_budget_limit(constraints, people=plan["people_number"])
         if budget is not None and self._current_cost(plan) > budget:
             return False, plan
+
+        remaining = (budget - self._current_cost(plan)) if budget is not None else None
 
         next_type = self._get_next_activity_type(plan, query)
         print(f"[DFS depth={depth}] Next: {next_type}, day={self._current_day(plan)}, time={self._current_time(plan)}")
 
-        # ── INTERCITY GO ───────────────────────────────────────────────────
+        # ── INTERCITY GO ─────────────────────────────────────────────────
         if next_type == "intercity_transport_go":
             options = self.intercity.select(plan["start_city"], plan["target_city"], "train",    "06:00")
             if not options:
@@ -308,10 +377,7 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 self._remove_last_activity(plan)
             return False, plan
 
-        # ── INTERCITY RETURN ───────────────────────────────────────────────
-        # At this point current_day == plan["days"] + 1, i.e. the departure
-        # day entry is the last (empty) itinerary entry.  We add the return
-        # train there, validate the full plan, and either accept or backtrack.
+        # ── INTERCITY RETURN ──────────────────────────────────────────────
         if next_type == "intercity_transport_return":
             options = self.intercity.select(plan["target_city"], plan["start_city"], "train",    "08:00")
             if not options:
@@ -334,9 +400,8 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 plan["itinerary"][-1]["activities"].pop()
             return False, plan
 
-        # ── RESTAURANT ─────────────────────────────────────────────────────
+        # ── RESTAURANT ───────────────────────────────────────────────────
         if next_type == "restaurant":
-            # Pre-filter by cuisine if a restaurant_type constraint is present
             cuisine = self._get_cuisine_requirement(constraints)
             if cuisine:
                 candidates = self.restaurants.select(
@@ -348,7 +413,8 @@ Output ONLY names, one per line, no numbers, no explanation."""
             else:
                 candidates = self.restaurants.select(plan["target_city"], key="name", func=lambda x: True)
 
-            ranked = self._rank_pois(candidates, query, plan, "restaurant")
+            ranked = self._rank_pois(candidates, query, plan, "restaurant",
+                                     remaining=remaining, budget=budget)
             for row in ranked[:5]:
                 activity = self._build_restaurant_activity(row, plan)
                 self._add_activity(plan, activity)
@@ -358,17 +424,17 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 self._remove_last_activity(plan)
             return False, plan
 
-        # ── ATTRACTION ─────────────────────────────────────────────────────
+        # ── ATTRACTION ───────────────────────────────────────────────────
         if next_type == "attraction":
             candidates = self.attractions.select(plan["target_city"], key="name", func=lambda x: True)
 
-            # Deduplicate: skip attractions already visited
             visited = self._visited_pois(plan)
             deduped = candidates[~candidates["name"].isin(visited)]
             if not deduped.empty:
                 candidates = deduped
 
-            ranked = self._rank_pois(candidates, query, plan, "attraction")
+            ranked = self._rank_pois(candidates, query, plan, "attraction",
+                                     remaining=remaining, budget=budget)
             for row in ranked[:5]:
                 activity = self._build_attraction_activity(row, plan)
                 self._add_activity(plan, activity)
@@ -378,18 +444,28 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 self._remove_last_activity(plan)
             return False, plan
 
-        # ── ACCOMMODATION ──────────────────────────────────────────────────
+        # ── ACCOMMODATION ────────────────────────────────────────────────
         if next_type == "accommodation":
             candidates = self.accommodations.select(plan["target_city"], key="name", func=lambda x: True)
-            ranked     = self._rank_pois(candidates, query, plan, "accommodation")
+
+            # For the last hotel night: pre-check that hotel cost + cheapest
+            # return transport still fits within budget.  Avoids exploring full
+            # last-day subtrees that are guaranteed to fail at return transport.
+            is_last_night   = (self._current_day(plan) == plan["days"])
+            min_return_cost = self._get_min_return_cost(plan) if (is_last_night and budget is not None) else 0
+
+            ranked = self._rank_pois(candidates, query, plan, "accommodation",
+                                     remaining=remaining, budget=budget)
 
             for row in ranked[:5]:
                 activity = self._build_hotel_activity(row, plan)
-                self._add_activity(plan, activity)
 
-                # Always advance to the next day after booking a hotel.
-                # After the last hotel (day N), this creates the empty
-                # departure day (day N+1) which triggers intercity_transport_return.
+                if is_last_night and budget is not None:
+                    projected = self._current_cost(plan) + float(activity["cost"]) + min_return_cost
+                    if projected > budget:
+                        continue
+
+                self._add_activity(plan, activity)
                 plan["itinerary"].append({
                     "day": len(plan["itinerary"]) + 1,
                     "activities": []
@@ -399,7 +475,6 @@ Output ONLY names, one per line, no numbers, no explanation."""
                 if success:
                     return True, result
 
-                # Backtrack: remove the empty next-day entry, then the hotel
                 if plan["itinerary"] and not plan["itinerary"][-1]["activities"]:
                     plan["itinerary"].pop()
                 self._remove_last_activity(plan)
@@ -408,31 +483,27 @@ Output ONLY names, one per line, no numbers, no explanation."""
 
         return False, plan
 
-    # ── PUBLIC API ────────────────────────────────────────────────────────────
+    # -- PUBLIC API -----------------------------------------------------------
 
     def plan_trip(self, query, start_city, target_city, days, people_number, constraints=None):
         """
         Build a full multi-day travel plan using DFS + LLM ranking.
 
-        Resulting itinerary structure:
-          days 1..N   — destination days, each with meals, attractions, hotel
-          day  N+1    — departure day with return transport only
-
-        day_count() counts only the overnight days (1..N), so the
-        constraint day_count == N is satisfied correctly.
-
-        Args:
-            query         : user's natural language query
-            start_city    : origin city e.g. "shanghai"
-            target_city   : destination city e.g. "beijing"
-            days          : number of overnight days at destination
-            people_number : number of travelers
-            constraints   : list of DSL constraint strings (from NL2DSL)
+        Optimizations vs baseline:
+        - LLM ranking cache: each (city, poi_type) pair ranked once; all
+          subsequent calls during backtracking reuse cached order.
+        - Budget-aware price sorting: when <30% of budget remains, candidates
+          sorted cheapest-first so tight-budget plans are found faster.
+        - Last-night hotel pre-check: before booking the final hotel, verify
+          that at least one return transport option fits in remaining budget.
+        - Extended budget parsing: handles <= X, < X, and / people < X.
 
         Returns:
-            Plan dict if found, None otherwise
+            Plan dict if found, None otherwise.
         """
-        print(f"\n[DFSPlanner] Planning: {start_city} → {target_city}, {days} days, {people_number} people")
+        print(f"\n[DFSPlanner] Planning: {start_city} -> {target_city}, {days} days, {people_number} people")
+
+        self._ranking_cache = {}  # reset cache for each new plan
 
         plan = {
             "start_city":    start_city,
@@ -449,7 +520,6 @@ Output ONLY names, one per line, no numbers, no explanation."""
         elapsed         = time_module.time() - self._start_time
         print(f"\n[DFSPlanner] Took {elapsed:.1f}s, success={success}")
 
-        # Clean up any empty trailing day left over from backtracking
         if result and result["itinerary"] and not result["itinerary"][-1]["activities"]:
             result["itinerary"].pop()
 
