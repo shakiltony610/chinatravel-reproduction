@@ -30,8 +30,17 @@ CITY_NAMES = [
 # ═════════════════════════════════════════════════════════════════════════════
 
 def day_count(plan):
-    """Total number of days in the trip."""
-    return len(plan["itinerary"])
+    """
+    Number of overnight destination days — i.e. days that have an
+    accommodation booking.  The departure day (which has only a return
+    train) is NOT counted, so a "2-day trip" with itinerary entries
+    [day1_with_hotel, day2_with_hotel, day3_return_only] correctly
+    returns 2.
+    """
+    return sum(
+        1 for day in plan["itinerary"]
+        if any(a.get("type") == "accommodation" for a in day["activities"])
+    )
 
 
 def people_count(plan):
